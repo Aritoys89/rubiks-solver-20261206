@@ -14,9 +14,14 @@
 //  - All pruning tables are generated at startup by breadth-first search (pure,
 //    deterministic work); the search budget is a fixed node count per cube, never
 //    the wall clock, so two runs produce byte-identical output.
-//  - Solutions are polished by merging adjacent same-face moves, and phase 1 is
-//    enumerated at the minimal depth and two depths beyond it, keeping the
-//    shortest total found within the node budget.
+//  - Solutions are polished by merging adjacent same-face moves. Phase 1 is
+//    enumerated at exact depths from the minimal depth up to four depths beyond
+//    it (capped at 12), keeping the shortest total found within the node budget;
+//    each G1 state is phase-2-searched once per last move, duplicates skipped.
+//  - The whole search runs on all three axes: the cube is relabeled so each
+//    opposite face pair in turn becomes the U/D axis, solved, and the moves are
+//    mapped back; the shortest of the three solutions wins. A relabeling keeps
+//    the centres reading U,R,F,D,L,B, so the relabeled cube is a valid cube.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -90,6 +95,68 @@ function applyMove(S, m) {
 }
 
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
+
+/* ---- whole-cube relabeling: try the two-phase split on all three axes ---- */
+// Face map pi: newFace[oldFace]; U=0,R=1,F=2,D=3,L=4,B=5.
+// A: U->R, R->D, D->L, L->U (the R/L pair becomes the U/D axis).
+// B: U->F, F->D, D->B, B->U (the F/B pair becomes the U/D axis).
+const PI_A = [1, 3, 2, 4, 0, 5];
+const PI_B = [2, 1, 3, 5, 4, 0];
+const INV_A = [4, 0, 2, 1, 3, 5]; // a move on face g of the relabeled cube is a move on INV_A[g] of the original
+const INV_B = [5, 1, 0, 2, 4, 3];
+const faceOfIdx = (idx) => (idx / 9) | 0;
+// Relabel a facelet string by pi: every facelet's colour c becomes pi(c) and
+// its position moves with the rotation (the corner/edge facelet tables give
+// the exact landing position). A relabeling keeps the centres reading
+// U,R,F,D,L,B, so the result is a valid cube; solving it splits phases on a
+// different axis of the same physical cube.
+function relabelFacelets(str, pi) {
+  const pos = new Array(54);
+  for (let f = 0; f < 6; f++) pos[9 * f + 4] = 9 * pi[f] + 4;
+  const cornerByFaces = {}; const edgeByFaces = {};
+  for (let j = 0; j < 8; j++) cornerByFaces[CORNER_FACELET[j].map(faceOfIdx).slice().sort().join(',')] = j;
+  for (let j = 0; j < 12; j++) edgeByFaces[EDGE_FACELET[j].map(faceOfIdx).slice().sort().join(',')] = j;
+  for (let i = 0; i < 8; i++) {
+    const faces = CORNER_FACELET[i].map(faceOfIdx);
+    const j = cornerByFaces[faces.map((f) => pi[f]).slice().sort().join(',')];
+    for (let n = 0; n < 3; n++) {
+      const target = pi[faceOfIdx(CORNER_FACELET[i][n])];
+      const n2 = CORNER_FACELET[j].findIndex((idx) => faceOfIdx(idx) === target);
+      pos[CORNER_FACELET[i][n]] = CORNER_FACELET[j][n2];
+    }
+  }
+  for (let i = 0; i < 12; i++) {
+    const faces = EDGE_FACELET[i].map(faceOfIdx);
+    const j = edgeByFaces[faces.map((f) => pi[f]).slice().sort().join(',')];
+    for (let n = 0; n < 2; n++) {
+      const target = pi[faceOfIdx(EDGE_FACELET[i][n])];
+      const n2 = EDGE_FACELET[j].findIndex((idx) => faceOfIdx(idx) === target);
+      pos[EDGE_FACELET[i][n]] = EDGE_FACELET[j][n2];
+    }
+  }
+  const out = new Array(54);
+  for (let q = 0; q < 54; q++) out[pos[q]] = FACES[pi[FACES.indexOf(str[q])]];
+  return out.join('');
+}
+const AXES = [
+  { pi: null, inv: [0, 1, 2, 3, 4, 5] },
+  { pi: PI_A, inv: INV_A },
+  { pi: PI_B, inv: INV_B },
+];
+// Solve on every axis and keep the shortest solution (moves mapped back).
+function solveBest(facelets) {
+  let best = null;
+  for (const ax of AXES) {
+    const cube = ax.pi ? fromFacelets(relabelFacelets(facelets, ax.pi)) : fromFacelets(facelets);
+    if (!cube) continue;
+    let s = solveCube(cube, NODES_PER_CUBE);
+    if (!s) s = solveCube(cube, NODES_PER_CUBE * 4);
+    if (!s) continue;
+    const mapped = simplify(s.map((m) => ax.inv[(m / 3) | 0] * 3 + (m % 3)));
+    if (!best || mapped.length < best.length) best = mapped;
+  }
+  return best;
+}
 
 // Parse a 54-letter facelet string into a cubie state, or null when it names no cube.
 function fromFacelets(s) {
@@ -284,7 +351,11 @@ const NODES_PER_CUBE = 40000000;
 // every solution reached within maxDepth; onSol may throw STOP to end the search.
 function dfs1(t, f, s, rem, lastFace, path, onSol) {
   if (++nodeCount > nodeBudget) throw ABORT;
-  if (t === 0 && f === 0 && s === 0) { onSol(path); return; }
+  // Report a G1 state only when reached exactly at the depth limit: the same
+  // state is found at its minimal depth in an earlier d1 iteration, so
+  // reporting it again here would only re-solve it in phase 2. Never extend
+  // past G1 (a path that enters G1 and leaves is not a phase-1 solution).
+  if (t === 0 && f === 0 && s === 0) { if (rem === 0) onSol(path); return; }
   if (rem === 0) return;
   if (h1(t, f, s) > rem) return;
   for (let m = 0; m < 18; m++) {
@@ -350,6 +421,10 @@ function solveCube(cube, budget) {
   const t0 = twistIndex(cube.co); const f0 = flipIndex(cube.eo); const s0 = sliceIndex(cube.ep);
   let best = null; let bestLen = Infinity;
   let d1min = -1;
+  // One phase-1 path per (G1 state, last move): a longer path to the same state
+  // with the same last move can never beat the shorter one (same phase 2, and
+  // the same boundary-merge potential), so later duplicates skip phase 2.
+  const seen1 = new Set();
   const stateAfter = (path) => {
     let S = cube;
     for (const m of path) S = applyMove(S, m);
@@ -358,10 +433,11 @@ function solveCube(cube, budget) {
   // Enumerate phase-1 solutions at increasing depth; for each, take the shortest
   // phase-2 solution that can still beat the best total found so far.
   // Phase-1 depth is capped at 12: deeper phase 1 costs far more nodes than the
-  // shorter phase 2 it can buy (measured: +1 move on 1 cube for 2x wall time).
+  // shorter phase 2 it can buy (measured at depth 13: +1 move on 1 cube for
+  // 2x wall time, with the node budget aborting the search part-way).
   for (let d1 = h1(t0, f0, s0); d1 <= 12; d1++) {
     if (d1 >= bestLen) break; // a longer phase 1 alone cannot beat the best total
-    if (d1min >= 0 && d1 > d1min + 3) break; // deeper phase 1 has diminishing returns
+    if (d1min >= 0 && d1 > d1min + 4) break; // deeper phase 1 has diminishing returns
     let found = 0;
     const cap = 100000; // phase-1 solutions tried per depth
     try {
@@ -370,6 +446,9 @@ function solveCube(cube, budget) {
         found++;
         const S = stateAfter(path);
         const cp = cpIndex(S.cp); const ep = ep8Index(S.ep); const sp = spIndex(S.ep);
+        const key1 = ((cp * 40320 + ep) * 24 + sp) * 18 + path[path.length - 1];
+        if (seen1.has(key1)) return;
+        seen1.add(key1);
         const maxD2 = bestLen === Infinity ? 18 : bestLen - path.length - 1;
         if (maxD2 >= h2(cp, ep, sp)) {
           const p2 = solvePhase2(cp, ep, sp, maxD2);
@@ -394,12 +473,8 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-  const cube = fromFacelets(facelets);
   let sol = null;
-  if (cube) {
-    sol = solveCube(cube, NODES_PER_CUBE);
-    if (!sol) sol = solveCube(cube, NODES_PER_CUBE * 4); // safety net: one bigger retry
-  }
+  if (fromFacelets(facelets)) sol = solveBest(facelets);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), sol ? sol.map(moveName).join(' ') + '\n' : '\n');
 }
